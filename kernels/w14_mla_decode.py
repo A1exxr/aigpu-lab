@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""w14 — MLA decode（吸收形态）Triton 骨架，命名对齐 DeepSeek 官方实现
+"""w14-a — MLA decode（吸收形态）Triton 骨架，命名对齐 DeepSeek 官方实现
 
 本文件只做三件事：
   1) 造尺子：ref_decode() 用 torch 算同一件事（fp64），是唯一判据来源
@@ -50,7 +50,7 @@ QK_NOPE_HEAD_DIM = 128    # d_h
 V_HEAD_DIM = 128          # d_v
 KV_DIM = KV_LORA_RANK + QK_ROPE_HEAD_DIM          # 576，cache 一行
 PEAK_GBS = 221.4          # 4060 实测带宽天花板
-BLOCK_M = 32
+BLOCK_M = 32              # 一个 program 管 32 个 head
 
 
 # ---------------------------------------------------------------- 尺子
@@ -205,7 +205,7 @@ def ref_decode(q_nope_absorbed, q_rope, kv_latent, k_rope, w_vc, o_proj, scale):
 def mla_decode_kernel(
     kv_cache_ptr, k_rope_ptr, q_abs_ptr, q_rope_ptr,
     partial_o_ptr, partial_m_ptr, partial_l_ptr,
-    stride_row, stride_krope,
+    stride_kv, stride_krope,
     s_kv, scale,
     BLOCK_KV: tl.constexpr,
     KV_LORA_RANK: tl.constexpr, QK_ROPE_HEAD_DIM: tl.constexpr, KV_DIM: tl.constexpr,
@@ -214,63 +214,91 @@ def mla_decode_kernel(
     """ 一个完整的 head，由 NUM_SPLITS 个 program 共同负责 
         每个 program 负责这个 head 的一段 KV，它们都加载同一个 head 的 query，但处理不同段的 KV
         各自算出一组部分 softmax 三元组 (acc, m, l)，最后由 mla_combine_kernel 合并
-        grid 形状(128, 8)  每个 head 被分为了 8 段，
-        program 数量：128*8 = 1024个
+        grid 形状(4, 6)  每个 head 被分为了 6 段，
+        program 数量：4*6 = 24个
+        每个 program 管 128/4 = 32 个 head 的一段 KV
+
+        一次性启动 4 × 6 = 24 个 program，每个 program 独立运行，互相不等待：
+        GPU 同时启动 24 个 program：
+        (pid_m=0, split_id=0)  (pid_m=0, split_id=1)  ...  (pid_m=0, split_id=5)
+        (pid_m=1, split_id=0)  (pid_m=1, split_id=1)  ...  (pid_m=1, split_id=5)
+        (pid_m=2, split_id=0)  ...
+        (pid_m=3, split_id=0)  ...                    ...  (pid_m=3, split_id=5)
+
+        拿到 split_id 后，program 用它算自己负责的 KV 段
+        每个 program 只读自己那段，6 个 program 拼起来覆盖全部 s_kv
+        它们并行跑，最后 mla_combine_kernel 把 6 份结果合并
     """
     # split-KV + online softmax
     # Decode阶段，天然并行度只有 H=128个head
-    pid_m = tl.program_id(0)
+    pid_m = tl.program_id(0)                        
     split_id = tl.program_id(1)
     h0 = pid_m * BLOCK_M                            # program 负责的 head 起点
+    
+    # 计算 KV 段：只依赖 split_id，不依赖 pid_m
+    per_split = tl.cdiv(s_kv, NUM_SPLITS)           # s_kv/6， s_kv= 512, 1024, 4096
 
-    per_split = tl.cdiv(s_kv, NUM_SPLITS)           # s_kv/8， s_kv= 512, 1024, 4096
-    kv_lo = split_id * per_split                    # program负责的这段KV的起点
-    kv_hi = tl.minimum(kv_lo + per_split, s_kv)     # 终点 
+    # 本 program 负责的这段 KV 的起点和终点
+    kv_lo = split_id * per_split                    
+    kv_hi = tl.minimum(kv_lo + per_split, s_kv)    
 
     offs_m = tl.arange(0, BLOCK_M)                  # 组内的 head 下标
-    offs_c = tl.arange(0, KV_LORA_RANK)             # 512
-    offs_r = tl.arange(0, QK_ROPE_HEAD_DIM)
+    offs_c = tl.arange(0, KV_LORA_RANK)             # 对于c_kc，行内只取到512； 这里传参传的是完整的kv_cache，所以要取前512维
+    offs_r = tl.arange(0, QK_ROPE_HEAD_DIM)         # 对于k_rope，行内只取到64； launch kernel里面传的参数是build case里面的k_rope，就是64维，
 
-    # 每个 program 只加载自己 head 的 query
+    # 加载 query：只依赖 pid_m，不依赖 split_id
+    # 处理同样的 32个head 组里的 program 加载同样的 query，但加载不同的 KV cache 段
+    # (h0 + offs_m)[:, None] 是 [32, 1]，offs_c[None, :] 是 [1, 512]，广播相加得到 [32, 512] 的地址矩阵
     q_abs = tl.load(q_abs_ptr + (h0 + offs_m)[:, None] * KV_LORA_RANK + offs_c[None, :])        # [BLOCK_M, 512]
     q_rope = tl.load(q_rope_ptr + (h0 + offs_m)[:, None] * QK_ROPE_HEAD_DIM + offs_r[None, :])  # [BLOCK_M, 64]
 
-    running_max = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)  
-    running_sum = tl.zeros([BLOCK_M], dtype=tl.float32)
-    acc         = tl.zeros([BLOCK_M, KV_LORA_RANK], dtype=tl.float32)   
+
+    running_max = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)       # [32]，每头一个
+    running_sum = tl.zeros([BLOCK_M], dtype=tl.float32)                     # [32]，每头一个
+    acc         = tl.zeros([BLOCK_M, KV_LORA_RANK], dtype=tl.float32)       # [32, 512]
 
     for kv_start in range(kv_lo, kv_hi, BLOCK_KV):      # BLOCK_KV 是 program 内部循环的块大小
-        offs_kv = kv_start + tl.arange(0, BLOCK_KV)     # BLOCK_KV = 64
+        offs_kv = kv_start + tl.arange(0, BLOCK_KV)     # BLOCK_KV = 32
         kv_mask = offs_kv < kv_hi
 
-        # 读 kv_cache 的一块 [BLOCK_KV, 512] 和 k_rope 的一段 [BLOCK_KV]
-        kv_ptrs = kv_cache_ptr + offs_kv[:, None] * stride_row + offs_c[None, :]
+        # 读 kv_cache 的一块 [BLOCK_KV, 512] 和 k_rope 的一段 [BLOCK_KV，64]
+        kv_ptrs = kv_cache_ptr + offs_kv[:, None] * stride_kv + offs_c[None, :]
         kv_blk = tl.load(kv_ptrs, mask=kv_mask[:, None], other=0.0)             # [BLOCK_KV, 512]
 
         krope_ptrs = k_rope_ptr + offs_kv[:, None] * stride_krope + offs_r[None, :]
-        krope_blk = tl.load(krope_ptrs, mask=kv_mask[:, None], other=0.0)        # [BLOCK_KV, 64]
+        krope_blk = tl.load(krope_ptrs, mask=kv_mask[:, None], other=0.0)       # [BLOCK_KV, 64]
         
 
         # scores = q_abs·kv_blk + q_rope·krope_v，乘 scale，越界置 -inf 
-        scores  = tl.dot(q_abs, tl.trans(kv_blk)) 
-        scores += tl.dot(q_rope, tl.trans(krope_blk)) 
+        # tl.dot 会自动用上 tensor core
+        scores  = tl.dot(q_abs, tl.trans(kv_blk))                               # [32, 512] @ [512, BLOCK_KV] → [32, BLOCK_KV]
+        scores += tl.dot(q_rope, tl.trans(krope_blk))                           # [32, 512] @ [512, BLOCK_KV] → [32, BLOCK_KV]
         scores *= scale
         scores = tl.where(kv_mask[None, :], scores, -float("inf"))
 
 
-        # online softmax —— 更新 running_max / running_sum / acc 
-        m_new       = tl.maximum(running_max, tl.max(scores, 1))            # 每行各取 max
-        alpha       = tl.exp(running_max - m_new)                           # [BLOCK_M]
-        probs       = tl.exp(scores - m_new[:, None])                       # [BLOCK_M, BLOCK_KV]
-        running_sum = running_sum * alpha + tl.sum(probs, 1)
-        acc         = acc * alpha[:, None] + tl.dot(probs.to(tl.float16), kv_blk)
+        # online softmax —— 更新 running_max / running_sum / acc，全部按行广播
+        m_new       = tl.maximum(running_max, tl.max(scores, 1))                # [32]，每行取 max
+        alpha       = tl.exp(running_max - m_new)                               # [BLOCK_M]
+        probs       = tl.exp(scores - m_new[:, None])                           # [BLOCK_M, BLOCK_KV]
+        running_sum = running_sum * alpha + tl.sum(probs, 1)                    # [32]
+        acc         = acc * alpha[:, None] + tl.dot(probs.to(tl.float16), kv_blk)   # [32, 512]
         running_max = m_new
 
 
     # 把这一段的 (acc, running_max, running_sum) 写回
-    # partial_o_ptr 形状 [H, NUM_SPLITS, 512]；partial_m/l 形状 [H, NUM_SPLITS]
-    tl.store(partial_o_ptr + (h0 + offs_m)[:, None] * NUM_SPLITS * KV_LORA_RANK
-                     + split_id * KV_LORA_RANK + offs_c[None, :], acc)
+    # partial_o_ptr 形状 [H, NUM_SPLITS, 512]
+    # 这里partial_o 第三维是 512，不是 576；k_rope 参与 score，不参与 acc 的加权累加
+    # oftmax 加权求和的对象是 latent，不是 k_rope
+
+    # partial_m/l 形状 [H, NUM_SPLITS]
+
+    # 这里(h0 + offs_m) 是向量 [32]，32 个 head 的编号，而要写的是 acc，形状 [32, 512]，必须升维
+    # split_id * KV_LORA_RANK 是一个标量，通过广播相加
+    tl.store(partial_o_ptr + (h0 + offs_m)[:, None] * NUM_SPLITS * KV_LORA_RANK + split_id * KV_LORA_RANK + offs_c[None, :], acc)
+    
+    # m 和 l 不需要升维，因为 running_max 和 l 是 [32]，每个 head 一个标量
+    # 要写的地址也是一个head一个地址，形状都是 [32]，直接匹配，不需要升维
     tl.store(partial_m_ptr + (h0 + offs_m) * NUM_SPLITS + split_id, running_max)
     tl.store(partial_l_ptr + (h0 + offs_m) * NUM_SPLITS + split_id, running_sum)
 
@@ -279,22 +307,31 @@ def mla_decode_kernel(
 def mla_combine_kernel(partial_o_ptr, partial_m_ptr, partial_l_ptr, latent_out_ptr,
                        KV_LORA_RANK: tl.constexpr, NUM_SPLITS: tl.constexpr,
                        SPLITS_PAD: tl.constexpr):
-    """把 NUM_SPLITS 段合并成一个 latent 输出（online softmax 的结合律）"""
+    """ 把 NUM_SPLITS 段合并成一个 latent 输出 """
     head_id = tl.program_id(0)
     offs_c = tl.arange(0, KV_LORA_RANK)
-    
-    offs_s = tl.arange(0, SPLITS_PAD)                     # 8（6 补到 8）
-    s_mask = offs_s < NUM_SPLITS
 
+    # 在run里面，num_splits=6，不是2的幂，tl.arange(0, N)要求N是2的幂
+    # 再用 mask 把 6~7 挡掉
+    offs_s = tl.arange(0, SPLITS_PAD)                       # [8]，不是 [6]
+    s_mask = offs_s < NUM_SPLITS                            # [8]，前 6 个 True
 
+    '''
+        partial_o 形状 [h, s, :]：head h 的第 s 段 split 的 512 维加权和
+        partial_m 形状 [h, s]：head h 的第 s 段 split 的最大 score
+        partial_l 形状 [h, s]：head h 的第 s 段 split 的指数和
+    '''
     base = head_id * NUM_SPLITS
+
+    # artial_m_ptr + base + offs_s：[6] 的地址，partial_m[head_id, 0:6]
     part_m = tl.load(partial_m_ptr + base + offs_s, mask=s_mask, other=-float("inf"))
     part_l = tl.load(partial_l_ptr + base + offs_s, mask=s_mask, other=0.0)
-    part_o = tl.load(partial_o_ptr + base * KV_LORA_RANK
-                     + offs_s[:, None] * KV_LORA_RANK + offs_c[None, :],
+    
+    # base是标量不能升维，offs_s是一维张量 [8]，要读的是 part_o，形状 [8, 512]，要升维
+    part_o = tl.load(partial_o_ptr + base * KV_LORA_RANK + offs_s[:, None] * KV_LORA_RANK + offs_c[None, :],
                      mask=s_mask[:, None], other=0.0)
 
-    m_all = tl.max(part_m, 0)
+    m_all = tl.max(part_m, 0)                                # 沿着第 0 维取 max
     weight = tl.exp(part_m - m_all)                          # [NUM_SPLITS]
     l_all = tl.sum(weight * part_l, 0)
     merged = tl.sum(weight[:, None] * part_o, 0) / l_all     # [512]
@@ -310,9 +347,9 @@ def run(case, block_kv=32, num_splits=6, warmup=10, iters=50):
     q_rope = case["q_rope"].to(dev)
     num_heads, s_kv = case["num_heads"], case["S_kv"]
 
-    partial_o = torch.empty(num_heads, num_splits, KV_LORA_RANK, device=dev, dtype=torch.float32)
-    partial_m = torch.full((num_heads, num_splits), -float("inf"), device=dev)
-    partial_l = torch.zeros(num_heads, num_splits, device=dev)
+    partial_o = torch.empty(num_heads, num_splits, KV_LORA_RANK, device=dev, dtype=torch.float32)           # [128, 6, 512]
+    partial_m = torch.full((num_heads, num_splits), -float("inf"), device=dev)                              # [128, 6]
+    partial_l = torch.zeros(num_heads, num_splits, device=dev)                                              # [128, 6]
     latent_out = torch.empty(num_heads, KV_LORA_RANK, device=dev, dtype=torch.float16)
     grid = (num_heads // BLOCK_M, num_splits)
 
