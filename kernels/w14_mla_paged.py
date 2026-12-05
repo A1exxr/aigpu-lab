@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""w14-b — MLA decode（吸收形态）+ 分页 KV；只动 地址怎么算 这一处
+""" w14-b — MLA decode（吸收形态）+ 分页 KV；只动 地址怎么算 这一处
 
 w14-a（连续 KV）cache 是 [S_kv, 576] 的连续张量，一行一个 token
 这要求每个请求的 KV cache 必须是一整块连续内存，但真实推理服务里：
@@ -16,18 +16,10 @@ w14-b 把 cache 切成固定大小的页（page），每页存 BLOCK_N 个 token
     page = offs_kv // BLOCK_N                       # 这条 key 落在第几个逻辑页
     off  = offs_kv %  BLOCK_N                       # 页内第几行
     phys = tl.load(block_table_ptr + page, ...)     # 逻辑页 → 物理页
-    row  = phys * BLOCK_N + off                      # 物理行号
+    row  = phys * BLOCK_N + off                     # 物理行号
     kv_blk    = tl.load(kv_cache_ptr + row[:, None] * KV_DIM + offs_c[None, :])
 
 softmax / dot / split-KV / combine 不变 —— 分页只影响“从哪读”，不影响“算什么”
-
-三个验收：
-    [1] 恒等页表：分页 kernel 的输出 vs 连续 kernel 的输出，要求 torch.equal 逐位相同
-    [2] 乱序页表：分页 kernel 的输出 vs fp64 参考，要求 rel < 3e-3
-    [3] 计时：分页 vs 连续，差值就是 跨页的代价
-
-跑法（WSL）：
-    /home/alex/miniconda3/envs/triton/bin/python kernels/w14_mla_paged.py
 """
 import math
 
@@ -78,8 +70,9 @@ def ref_decode(q_nope_absorbed, q_rope, kv_latent, k_rope, w_vc, o_proj, scale):
 
 
 def build_case(S_kv, block_n=16, shuffle=True, seed=0):
-    """和 w14 的 build_case 同一条链路，多出三件事：
-       ① 把连续 cache 打散成页 ② 造 block_table ③ 造「乱序」页表
+    """
+        和 w14 的 build_case 同一条链路，多出三件事：
+        把连续 cache 打散成页 ——> 造 block_table ——> 造 乱序 页表
     """
     num_heads, hidden, q_lora = NUM_HEADS, HIDDEN, Q_LORA_RANK
     raw = build_weights(num_heads, QK_NOPE_HEAD_DIM, KV_LORA_RANK, QK_ROPE_HEAD_DIM,
@@ -129,7 +122,8 @@ def build_case(S_kv, block_n=16, shuffle=True, seed=0):
     table_identity = torch.arange(n_pages, dtype=torch.int32)      
     # 乱序页表：物理页号打乱（要保证是 0..n_pages-1 的一个排列）
     if shuffle:
-        # 0 到 npages-1 的随机排列
+        # torch.randperm(n)，生成 0 到 n-1 的一个随机排列，返回一个长度为 n 的一维张量
+        # 这里就是生成一个 模拟页表，里面放的就是 打乱的物理页号
         # 比如 [3, 0, 5, 1, ...] 逻辑页 0 放物理页 perm[0]，逻辑页 1 放物理页 perm[1]，
         perm = torch.randperm(n_pages, generator=g).to(torch.int32)     
     else:
@@ -137,12 +131,14 @@ def build_case(S_kv, block_n=16, shuffle=True, seed=0):
 
     kv_half = kv_cache.half()       # build_case算出来的是fp64的，转成fp16版本 —— [S_kv, 576]，fp16
     # pages 是分页后的 KV 数据本体 ———— 物理页存储的数据 ———— 不是页表，页表是 block_table = perm  形状是 [n_pages]
-    pages = torch.zeros(n_pages, block_n, KV_DIM, dtype=torch.float16)   # [npages, block_n, 576]
+    pages = torch.zeros(n_pages, block_n, KV_DIM, dtype=torch.float16)   # [npages, block_n, 576] [物理页的数量, 页大小, 每个token维度]  
     # perm[logical_page]:把逻辑页号翻译成物理页号
+    # 这是 Pytorch 的高级索引赋值，用两个 [512] 的整数数组去索引 pages 的前两维，得到一个 [512, 576] 的“视图”
+    # 赋值就是把这 512 行数据散射（scatter）到 pages 的对应位置  ————> pages[idx1, idx2] = value
     pages[perm[logical_page], slot] = kv_half                            # 按乱序把数据存进去
 
 
-    # 恒等页表版本（同样是分页布局，只是表是身份映射）
+    # 物理布局和逻辑顺序完全一致
     pages_id = torch.zeros(n_pages, block_n, KV_DIM, dtype=torch.float16)
     pages_id[table_identity[logical_page], slot] = kv_half
 
@@ -201,22 +197,20 @@ def mla_decode_kernel(
         if PAGED:
             # ---- 分页：逻辑序号 → 物理行号 ----
             # 这里 offs_kv 就是 逻辑行号/token号
-            page = offs_kv // BLOCK_N                                       # 这条 key 落在第几个逻辑页
+            page = offs_kv // BLOCK_N                                       # 这条 key 落在第几个逻辑页；  page 形状是 [BLOCK_KV]，每个 token 的逻辑页号
             slot = offs_kv % BLOCK_N                
-            phys = tl.load(block_table_ptr + page, mask=kv_mask, other=0)   # 逻辑页 → 物理页
-            row = phys * BLOCK_N + slot                                     # 物理行号
-            kv_blk = tl.load(kv_cache_ptr + row[:, None] * KV_DIM + offs_c[None, :],
-                             mask=kv_mask[:, None], other=0.0)
+
+            # 这里 block_table 是运行时才确定的数据，不是编译期常量，所以要load读进来
+            # block_table = perm，  形状 [n_pages]，里面只有物理页号
+            phys = tl.load(block_table_ptr + page, mask=kv_mask, other=0)   # 逻辑页 → 物理页        [BLOCK_KV]，每个 token 的物理页号
+            row = phys * BLOCK_N + slot                                     # 物理行号  [物理页号*BLOCK_N, 576]
+            
+            kv_blk = tl.load(kv_cache_ptr + row[:, None] * KV_DIM + offs_c[None, :], mask=kv_mask[:, None], other=0.0)
             # k_rope 就在同一行的后 64 列，不再单独一个张量
-            krope_blk = tl.load(kv_cache_ptr + row[:, None] * KV_DIM
-                                + (KV_LORA_RANK + offs_r)[None, :],
-                                mask=kv_mask[:, None], other=0.0)
+            krope_blk = tl.load(kv_cache_ptr + row[:, None] * KV_DIM + (KV_LORA_RANK + offs_r)[None, :], mask=kv_mask[:, None], other=0.0)
         else:
-            # ---- 连续：原来的写法 ----
-            kv_blk = tl.load(kv_cache_ptr + offs_kv[:, None] * stride_kv + offs_c[None, :],
-                             mask=kv_mask[:, None], other=0.0)
-            krope_blk = tl.load(k_rope_ptr + offs_kv[:, None] * stride_krope + offs_r[None, :],
-                                mask=kv_mask[:, None], other=0.0)
+            kv_blk = tl.load(kv_cache_ptr + offs_kv[:, None] * stride_kv + offs_c[None, :], mask=kv_mask[:, None], other=0.0)
+            krope_blk = tl.load(k_rope_ptr + offs_kv[:, None] * stride_krope + offs_r[None, :], mask=kv_mask[:, None], other=0.0)
 
         scores = tl.dot(q_abs, tl.trans(kv_blk))
         scores += tl.dot(q_rope, tl.trans(krope_blk))
@@ -260,14 +254,41 @@ def mla_combine_kernel(partial_o_ptr, partial_m_ptr, partial_l_ptr, latent_out_p
 
 
 # ---------------------------------------------------------------- 驱动
+# ---------------------------------------------------------------- 性能测试脚手架
+PEAK_GBS = 221.4          # 4060 实测峰值；标称 272、ncu 口径 262，一律用 221.4
+_L2 = torch.empty(256 * 1024 * 1024 // 4, dtype=torch.int32, device="cuda")
+
+
+def bench(fn, rounds=5, iters=1, flush=True, warmup=5):
+    """返回 (median_ms, min_ms, max_ms)。
+       flush=True,  iters=1  -> 冷态：每轮先冲 L2，和 ncu 的 dram 口径可比
+       flush=False, iters=50 -> 热态：L2 全命中，看 launch + 计算 + 依赖链
+    """
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    ts = []
+    for _ in range(rounds):
+        if flush:
+            _L2.zero_()                       # 在计时窗口之外
+        e0, e1 = torch.cuda.Event(True), torch.cuda.Event(True)
+        e0.record()
+        for _ in range(iters):
+            fn()
+        e1.record()
+        torch.cuda.synchronize()
+        ts.append(e0.elapsed_time(e1) / iters)
+    ts.sort()
+    return ts[len(ts) // 2], ts[0], ts[-1]
+
+
+# num_splits=6：24 CTA = 24 SM 整数波；加到 8 / 12 只会多出半波
 def run(case, paged=True, table_key="block_table", pages_key="pages",
-        block_kv=32, num_splits=None):
+        block_kv=32, num_splits=6, return_once=False):
     dev = "cuda"
     q_abs = case["q_nope_absorbed"].to(dev)
     q_rope = case["q_rope"].to(dev)
     num_heads, s_kv = case["num_heads"], case["S_kv"]
-    if num_splits is None:
-        num_splits = 6                      # 24 CTA = 24 SM 整数波；加到 8 / 12 只会多出半波
 
     if paged:
         '''
@@ -319,19 +340,11 @@ def run(case, paged=True, table_key="block_table", pages_key="pages",
     torch.cuda.synchronize()
     latent = latent_out.clone()
 
-    def bench():
-        ev0, ev1 = torch.cuda.Event(True), torch.cuda.Event(True)
-        ev0.record()
-        for _ in range(50):
-            once()
-        ev1.record()
-        torch.cuda.synchronize()
-        return ev0.elapsed_time(ev1) / 50
+    if return_once:
+        return latent, once
 
-    for _ in range(10):
-        bench()
-    ts = sorted(bench() for _ in range(5))
-    return latent, ts[len(ts) // 2]
+    med, _, _ = bench(once)
+    return latent, med
 
 
 def epilogue(latent, case):
@@ -340,43 +353,88 @@ def epilogue(latent, case):
     return (v.reshape(-1) @ case["o_proj"].to(dev).float().T).cpu().double()
 
 
-def main():
-    torch.manual_seed(0)
-    assert torch.cuda.is_available(), "需要 GPU"
-    print(torch.cuda.get_device_name(0))
-    print(f"DeepSeek-V2  hidden={HIDDEN}  heads={NUM_HEADS}  q_lora={Q_LORA_RANK}  "
-          f"BLOCK_N=16  BLOCK_M={BLOCK_M}  BLOCK_KV=32  NUM_SPLITS=6")
+# ---------------------------------------------------------------- 实测带宽（ncu）
+NCU = "/usr/local/cuda/bin/ncu"
+_UNIT = {"ns": 1e-3, "us": 1.0, "ms": 1e3, "s": 1e6}   # ncu 的时间默认是 ns
 
-    for s_kv in (512, 1024, 4096):
+
+def measure_ncu(s_kv, paged, ns, kernel="mla_decode_kernel"):
+    """跑一次 ncu，返回 (dram_bytes, duration_us)；两者必须来自同一次 launch。"""
+    import csv
+    import io
+    import subprocess
+    import sys
+
+    code = (f"import torch, w14_mla_paged as m; c = m.build_case({s_kv}, block_n=16, shuffle=True); "
+            f"_, once = m.run(c, paged={paged}, num_splits={ns}, return_once=True); "
+            "once(); torch.cuda.synchronize()")
+    out = subprocess.run(
+        [NCU, "--csv", "--target-processes", "all", "-k", kernel, "--launch-count", "1",
+         "--metrics", "dram__bytes_read.sum,gpu__time_duration.sum", sys.executable, "-c", code],
+        capture_output=True, text=True, check=True).stdout
+
+    MET = ("dram__bytes_read.sum", "gpu__time_duration.sum")
+    got = {r[-3]: r for r in csv.reader(io.StringIO(out)) if len(r) >= 3 and r[-3] in MET}
+    return (float(got[MET[0]][-1].replace(",", "")),
+            float(got[MET[1]][-1].replace(",", "")) * _UNIT[got[MET[1]][-2]])
+
+
+def main():
+    import sys
+
+    torch.manual_seed(0)
+    print(torch.cuda.get_device_name(0))
+
+    if "--ncu" in sys.argv:
+        # S 上限 32768：KV 37.7 MB 已超 L2(24 MB)，DRAM 会被真读。
+        # 65536 会让 build_case 在 CPU 侧同时持三份 75 MB 张量，WSL 5 GB 主机内存
+        # 直接 OOM killer（rc=9），与 GPU 无关。
+        cases = [(512, True, 6), (4096, True, 6), (16384, True, 6), (32768, True, 6)]
+        print(f"{'S_kv':>7} {'paged':>5} {'splits':>6} {'dram_MB':>9} {'dur_us':>9} "
+              f"{'GB/s':>7} {'%of221':>7}")
+        rows = []
+        for s_kv, paged, ns in cases:
+            b, us = measure_ncu(s_kv, paged, ns)
+            gbps = b / (us * 1e-6) / 1e9
+            rows.append(dict(S=s_kv, paged=int(paged), splits=ns, dram_mb=round(b / 2 ** 20, 2),
+                             dur_us=round(us, 1), gbps=round(gbps, 1),
+                             pct_of_peak=round(gbps / PEAK_GBS * 100, 1)))
+            r = rows[-1]
+            print(f"{s_kv:>7} {int(paged):>5} {ns:>6} {r['dram_mb']:>9} "
+                  f"{r['dur_us']:>9} {r['gbps']:>7} {r['pct_of_peak']:>6}%")
+        write_csv("results/mla_perf_ncu.csv", rows)
+        return
+
+    # 不带 --ncu：只报正确性与延迟，带宽必须走 --ncu（名义带宽会骗人）
+    print(f"DeepSeek-V2 hidden={HIDDEN} heads={NUM_HEADS} q_lora={Q_LORA_RANK} "
+          f"BLOCK_N=16 BLOCK_M={BLOCK_M} BLOCK_KV=32")
+    print(f"{'S_kv':>6} {'paged':>5} {'splits':>6} {'cold_us':>9} {'hot_us':>8} {'rel':>9}")
+    rows = []
+    for s_kv in (512, 1024, 2048, 4096, 8192, 16384):
         case = build_case(s_kv, block_n=16, shuffle=True)
         ref = case["ref"].flatten()
+        for paged in (False, True):
+            for ns in (4, 6, 8):
+                latent, once = run(case, paged=paged, num_splits=ns, return_once=True)
+                rel = ((epilogue(latent, case) - ref).abs().max() / ref.abs().max()).item()
+                cold, _, _ = bench(once, rounds=5, iters=1, flush=True)
+                hot, _, _ = bench(once, rounds=5, iters=50, flush=False)
+                rows.append(dict(S=s_kv, paged=int(paged), splits=ns,
+                                 cold_us=round(cold * 1000, 1), hot_us=round(hot * 1000, 2),
+                                 rel=f"{rel:.1e}"))
+                r = rows[-1]
+                print(f"{s_kv:>6} {int(paged):>5} {ns:>6} {r['cold_us']:>9} "
+                      f"{r['hot_us']:>8} {r['rel']:>9}")
+    write_csv("results/mla_perf_latency.csv", rows)
 
-        # 连续版（对照组）
-        latent_c, t_c = run(case, paged=False)
-        out_c = epilogue(latent_c, case)
-        rel_c = (out_c - ref).abs().max().item() / ref.abs().max().item()
 
-        # 分页 + 恒等页表
-        latent_i, _ = run(case, paged=True, table_key="block_table_id", pages_key="pages_id")
-        same = torch.equal(latent_i, latent_c)
-
-        # 分页 + 乱序页表
-        latent_p, t_p = run(case, paged=True, table_key="block_table", pages_key="pages")
-        out_p = epilogue(latent_p, case)
-        rel_p = (out_p - ref).abs().max().item() / ref.abs().max().item()
-
-        n_groups = NUM_HEADS // BLOCK_M
-        nbytes = (n_groups * s_kv * KV_DIM * 2
-                  + NUM_HEADS * (KV_LORA_RANK + QK_ROPE_HEAD_DIM) * 2
-                  + case["hidden"] * 2)
-
-        print(f"\nS_kv={s_kv:5d}")
-        print(f"  [1] 恒等页表 vs 连续      latent_out 逐位相同 = {same}")
-        print(f"  [2] 乱序页表 vs fp64 参考 rel = {rel_p:.1e}   (连续版 rel = {rel_c:.1e})")
-        print(f"  [3] 连续 {t_c*1000:7.1f} us | 分页 {t_p*1000:7.1f} us   "
-              f"跨页代价 {(t_p/t_c-1)*100:+5.1f}%")
-        print(f"      分页带宽 {nbytes/(t_p*1e-3)/1e9:6.1f} GB/s "
-              f"({nbytes/(t_p*1e-3)/1e9/PEAK_GBS*100:5.1f}% of {PEAK_GBS})")
+def write_csv(path, rows):
+    import csv
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    print(f"\n-> {path}")
 
 
 if __name__ == "__main__":

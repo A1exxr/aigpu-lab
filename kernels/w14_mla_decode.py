@@ -139,12 +139,27 @@ def build_case(S_kv, seed=0):
     # 对前 512 做 RMSNorm，再和后 64 的 RoPE 结果拼接
     kv_latent = _rmsnorm(compressed_kv, gamma_kv)            # [S_kv, 512] 写 cache 前先 norm
     k_rope = _rope(k_pe, torch.arange(S_kv))                 # [S_kv, 64] 位置 0..S_kv-1
-    kv_cache = torch.cat([kv_latent, k_rope], dim=1)         # [S_kv, 576] ← cache 本体
+    kv_cache = torch.cat([kv_latent, k_rope], dim=1)         # [S_kv, 576]  KV cache 本体
 
 
     # ---- Q 侧：一次投出 H*192，再按 128 + 64 切 ----
-    # Q 两级压缩： h ——> c_Q(1536维) ——> q(H * 192)
-    c_q = _rmsnorm(h_q @ q_a_proj.T, gamma_q)               # 将h进行压缩，并归一化，[1, 5120] ——> [1, q_lora_rank]
+    '''
+        整个 MLA 模型 从 embedding 之后、进入第一层 Transformer 开始，hidden 宽度就是 5120，每一层的输入输出都是 [*, 5120]
+        他们词表里 toke n的形状就是[1, 5120]
+        所以第一层 input_ids[1, seq_len] ————> embedding后，每个 token 的表示是 [1, 5120] ..... ————>其中 q 形状是[128, 192] 128个头，每个头 128 维 nope + 64 维 rope
+
+        q [128, 192] 是 MLA 内部的中间量，不是 MLA 的输出
+        MLA 层的输出是 o_proj [1, 5120]，和输入同宽，用来做残差相加
+
+        所以这里 hidden = 5120
+    '''
+
+    # Q 的路径： h ——— w_dq ———> c_q(1536维) ——— w_uq ———> q_c(H * 192)
+    #                           c_q ——— w_qr ———> q_r (H * 64)        
+
+    # 这里直接进行了RMSNorm，官方：保持其尺度稳定（keeps its scale stable），否则训练会明显不稳定
+    # 然后再分成 nope 和 rope
+    c_q = _rmsnorm(h_q @ q_a_proj.T, gamma_q)               # 将h进行压缩，并归一化，[1, 5120] ——> [1, q_lora_rank]     latent c_q
 
     # 把 1536 维的 c_q 升维到 24576 维(128 头 × 192 维)，[1, 1536] @ [H*192, 1536]^T = [1, 24576]，再重新排列成 [128, 192]
     q_out = (c_q @ q_b_proj.T).view(num_heads, QK_NOPE_HEAD_DIM + QK_ROPE_HEAD_DIM)
@@ -190,14 +205,14 @@ def ref_decode(q_nope_absorbed, q_rope, kv_latent, k_rope, w_vc, o_proj, scale):
     scores = scores * scale
     probs = torch.softmax(scores, dim=-1)                        # [H, S_kv]
     
-    # 标准attention的输出是 分数(probs) * V，但 V 要通过 w_uv 重建 ———— V = kv_latent @ w_uv
+    # 标准 attention 的输出是 分数(probs) * V，但 V 要通过 w_uv 重建 ———— V = kv_latent @ w_uv
     # 这里先把 probs 和 latent相乘，然后再重建，数学上等价，还减少计算量，重建 V 的矩阵乘从 S_kv 次降到 1 次
     # 每个头在潜空间里 softmax 加权后的结果
-    latent_out = probs @ kv_latent                               # [H, kv_lora_rank]  
-    v = torch.einsum("hk,hkd->hd", latent_out, w_vc)             # [H, v_head_dim]
-    # v 是 [H, 128]，reshape(-1) 拉平成一维[16384]
+    latent_out = probs @ kv_latent                                      # [H, kv_lora_rank]  
+    head_out = torch.einsum("hk,hkd->hd", latent_out, w_vc)             # [H, v_head_dim]
+    # head_out 是 [H, 128]，reshape(-1) 拉平成一维[16384]
     # o_proj 输出投影矩阵[hidden, H*128]，把 16384 维的头空间投影回 5120 维的 hidden 空间
-    return v.reshape(-1) @ o_proj.T                              # [hidden]
+    return head_out.reshape(-1) @ o_proj.T                              # [hidden]
 
 
 # ---------------------------------------------------------------- 骨架
@@ -214,7 +229,7 @@ def mla_decode_kernel(
     """ 一个完整的 head，由 NUM_SPLITS 个 program 共同负责 
         每个 program 负责这个 head 的一段 KV，它们都加载同一个 head 的 query，但处理不同段的 KV
         各自算出一组部分 softmax 三元组 (acc, m, l)，最后由 mla_combine_kernel 合并
-        grid 形状(4, 6)  每个 head 被分为了 6 段，
+        grid 形状(4, 6)  128 个 head 被分成 4 份，然后每个 head 的 KV 序列（token 维度）被分为了 6 段，每段约 s_kv/6 个
         program 数量：4*6 = 24个
         每个 program 管 128/4 = 32 个 head 的一段 KV
 
@@ -228,6 +243,10 @@ def mla_decode_kernel(
         拿到 split_id 后，program 用它算自己负责的 KV 段
         每个 program 只读自己那段，6 个 program 拼起来覆盖全部 s_kv
         它们并行跑，最后 mla_combine_kernel 把 6 份结果合并
+
+        这里选择 NUM_SPITS = 6，是因为 grid 是 (128/32) × num_splits = 4 × splits，而这台卡只有 24 个 SM
+        splits = 8 → 32 个 CTA：24 个 SM 各领一个，剩下 8 个 CTA 要排队等第一批跑完 → 1.33 波，wall time 由“跑了两份的那 8 个 SM”决定
+        splits = 6 → 24 个 CTA：正好一个 SM 一个，一波跑完
     """
     # split-KV + online softmax
     # Decode阶段，天然并行度只有 H=128个head
@@ -244,11 +263,12 @@ def mla_decode_kernel(
 
     offs_m = tl.arange(0, BLOCK_M)                  # 组内的 head 下标
     offs_c = tl.arange(0, KV_LORA_RANK)             # 对于c_kc，行内只取到512； 这里传参传的是完整的kv_cache，所以要取前512维
-    offs_r = tl.arange(0, QK_ROPE_HEAD_DIM)         # 对于k_rope，行内只取到64； launch kernel里面传的参数是build case里面的k_rope，就是64维，
+    offs_r = tl.arange(0, QK_ROPE_HEAD_DIM)         # 对于k_rope，行内只取到64； launch kernel里面传的参数是build case里面的k_rope，就是64维
 
     # 加载 query：只依赖 pid_m，不依赖 split_id
     # 处理同样的 32个head 组里的 program 加载同样的 query，但加载不同的 KV cache 段
     # (h0 + offs_m)[:, None] 是 [32, 1]，offs_c[None, :] 是 [1, 512]，广播相加得到 [32, 512] 的地址矩阵
+    # q_abs [128, 512]   q_rope [128, 64]
     q_abs = tl.load(q_abs_ptr + (h0 + offs_m)[:, None] * KV_LORA_RANK + offs_c[None, :])        # [BLOCK_M, 512]
     q_rope = tl.load(q_rope_ptr + (h0 + offs_m)[:, None] * QK_ROPE_HEAD_DIM + offs_r[None, :])  # [BLOCK_M, 64]
 
@@ -278,10 +298,10 @@ def mla_decode_kernel(
 
 
         # online softmax —— 更新 running_max / running_sum / acc，全部按行广播
-        m_new       = tl.maximum(running_max, tl.max(scores, 1))                # [32]，每行取 max
-        alpha       = tl.exp(running_max - m_new)                               # [BLOCK_M]
-        probs       = tl.exp(scores - m_new[:, None])                           # [BLOCK_M, BLOCK_KV]
-        running_sum = running_sum * alpha + tl.sum(probs, 1)                    # [32]
+        m_new       = tl.maximum(running_max, tl.max(scores, 1))                    # [32]，每行取 max
+        alpha       = tl.exp(running_max - m_new)                                   # [BLOCK_M]
+        probs       = tl.exp(scores - m_new[:, None])                               # [BLOCK_M, BLOCK_KV]
+        running_sum = running_sum * alpha + tl.sum(probs, 1)                        # [32]
         acc         = acc * alpha[:, None] + tl.dot(probs.to(tl.float16), kv_blk)   # [32, 512]
         running_max = m_new
 
@@ -321,20 +341,21 @@ def mla_combine_kernel(partial_o_ptr, partial_m_ptr, partial_l_ptr, latent_out_p
         partial_m 形状 [h, s]：head h 的第 s 段 split 的最大 score
         partial_l 形状 [h, s]：head h 的第 s 段 split 的指数和
     '''
-    base = head_id * NUM_SPLITS
+    base = head_id * NUM_SPLITS         # head_id 已经把 head 维度固定了，load 出来只有 split 维
 
     # artial_m_ptr + base + offs_s：[6] 的地址，partial_m[head_id, 0:6]
-    part_m = tl.load(partial_m_ptr + base + offs_s, mask=s_mask, other=-float("inf"))
-    part_l = tl.load(partial_l_ptr + base + offs_s, mask=s_mask, other=0.0)
-    
+    part_m = tl.load(partial_m_ptr + base + offs_s, mask=s_mask, other=-float("inf"))   # part_m 形状 [8]
+    part_l = tl.load(partial_l_ptr + base + offs_s, mask=s_mask, other=0.0)             # [8]
+     
     # base是标量不能升维，offs_s是一维张量 [8]，要读的是 part_o，形状 [8, 512]，要升维
     part_o = tl.load(partial_o_ptr + base * KV_LORA_RANK + offs_s[:, None] * KV_LORA_RANK + offs_c[None, :],
-                     mask=s_mask[:, None], other=0.0)
+                     mask=s_mask[:, None], other=0.0)                                   # [8, 512]
 
     m_all = tl.max(part_m, 0)                                # 沿着第 0 维取 max
     weight = tl.exp(part_m - m_all)                          # [NUM_SPLITS]
     l_all = tl.sum(weight * part_l, 0)
     merged = tl.sum(weight[:, None] * part_o, 0) / l_all     # [512]
+    # merged是一维的，offs_c 也是一维的 [512]，不需要升维
     tl.store(latent_out_ptr + head_id * KV_LORA_RANK + offs_c, merged.to(tl.float16))
 
 
@@ -416,7 +437,7 @@ def main():
         case = build_case(s_kv)
         diff, denom = run(case)
         ok = ok and (diff / denom < 3e-3)
-    print("PASS" if ok else "FAIL（TODO 没填完，或填错了）")
+    print("PASS" if ok else "FAIL")
 
 
 if __name__ == "__main__":
